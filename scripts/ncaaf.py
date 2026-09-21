@@ -82,24 +82,33 @@ class _GuardedRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_GuardedRedirect)
 
 
-def _safe_read_json(path):
+def _safe_read_json(path, max_bytes=MAX_OUTPUT_BYTES):
     """Read JSON through O_NOFOLLOW, refusing non-regular files.
 
     A symlink planted at a predictable cache path must not redirect
-    plugin reads into another file.
+    plugin reads into another file. Reads are byte-capped so a hostile
+    cache can never become an unbounded in-memory object.
     """
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("cache path is not a regular file")
-        with os.fdopen(fd, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except BaseException:
+        chunks = []
+        remaining = max_bytes + 1
+        while True:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+            if remaining <= 0:
+                raise ValueError("cache exceeds size cap")
+        return json.loads(b"".join(chunks).decode("utf-8", "replace"))
+    finally:
         try:
             os.close(fd)
         except OSError:
             pass
-        raise
 
 
 def _safe_write_json(path, obj):
@@ -669,6 +678,16 @@ def fetch_fantasy(season, week, stype="regular", timeout=20):
     return {"season": season, "week": week, "season_type": stype, "positions": {}}
 
 
+def _trim_lists(out):
+    """Cap aggregated remote lists in place. Idempotent."""
+    if isinstance(out.get("games"), list):
+        out["games"] = out["games"][:MAX_GAMES]
+    nfl = out.get("nfl")
+    if isinstance(nfl, dict) and isinstance(nfl.get("games"), list):
+        nfl["games"] = nfl["games"][:MAX_NFL_GAMES]
+    return out
+
+
 def _bound_output(out):
     """Cap aggregated remote lists and the final serialized size.
 
@@ -677,11 +696,7 @@ def _bound_output(out):
     blob buffered by the shell. Trim lists first, then enforce a byte
     cap by shedding the optional fantasy section before erroring out.
     """
-    if isinstance(out.get("games"), list):
-        out["games"] = out["games"][:MAX_GAMES]
-    nfl = out.get("nfl")
-    if isinstance(nfl, dict) and isinstance(nfl.get("games"), list):
-        nfl["games"] = nfl["games"][:MAX_NFL_GAMES]
+    _trim_lists(out)
     blob = json.dumps(out)
     if len(blob) <= MAX_OUTPUT_BYTES:
         return blob
@@ -767,7 +782,10 @@ def main(argv):
             out["fantasy"] = fantasy
             out["sleeper"] = state
         try:
-            _safe_write_json(CACHE, out)
+            # Trim before caching so the cache can never hold more than
+            # the shell is willing to buffer; the fallback path below
+            # re-enforces the serialized cap on the way out.
+            _safe_write_json(CACHE, _trim_lists(out))
         except OSError:
             pass
         print(_bound_output(out))
@@ -781,7 +799,11 @@ def main(argv):
         if cached:
             cached["stale"] = True
             cached["error"] = str(e)
-            print(json.dumps(cached))
+            try:
+                print(_bound_output(cached))
+            except ValueError:
+                print(json.dumps({"error": "cached result exceeded size cap",
+                                  "year": year, "week": week, "games": []}))
             return 0
         print(json.dumps({"error": str(e), "year": year, "week": week, "games": []}))
         return 1
