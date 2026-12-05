@@ -25,6 +25,7 @@ import os
 import stat
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 BASE_LIVE = "https://ncaa-api.henrygd.me/scoreboard/football/fbs/{year}/{week}/all-conf"
@@ -145,6 +146,7 @@ ABBREV = {
     "neb": "nebraska", "nev": "nevada", "okla": "oklahoma", "tex": "texas",
     "wis": "wisconsin", "wyo": "wyoming", "colo": "colorado", "ga": "georgia",
     "la": "louisiana", "nc": "north carolina", "va": "virginia",
+    "jax": "jacksonville",
     "w": "west", "e": "east", "s": "south", "n": "north", "c": "central",
 }
 
@@ -280,7 +282,9 @@ def norm_tokens(name):
     tokens = set()
     for tok in re.split(r"[^a-z0-9]+", text):
         if len(tok) <= 1:
-            continue
+            tok = ABBREV.get(tok, tok)
+            if len(tok) <= 1:
+                continue
         tokens.add(ABBREV.get(tok, tok))
     # Multi-word expansions ("north carolina") contribute each word too.
     expanded = set()
@@ -458,6 +462,154 @@ def enrich_games(games):
             if (not g.get("clock") or g.get("clock") == "0:00") and best["clock"]:
                 g["clock"] = best["clock"]
     return games, patched
+
+
+# ESPN conference ids (football) -> the conferenceSeo slugs the panel filter
+# uses. Verified against live scoreboard events Dec 2026.
+ESPN_CF_SLUGS = {
+    "1": "acc", "4": "big-12", "5": "big-ten", "8": "sec", "9": "pac-12",
+    "12": "cusa", "15": "mac", "17": "mountain-west", "37": "sun-belt",
+    "151": "american",
+}
+
+
+def _et(dt):
+    try:
+        from zoneinfo import ZoneInfo
+        return dt.astimezone(ZoneInfo("America/New_York"))
+    except Exception:  # noqa: BLE001 - tz data missing: UTC is close enough
+        return dt
+
+
+def norm_cf_espn(ev):
+    """ESPN CFB scoreboard event -> the same game dict norm_game produces.
+
+    ESPN's default scoreboard window covers everything the NCAA feed does
+    plus conference titles, CFP games and bowls (the NCAA scoreboard has
+    none of those). curatedRank.current is the AP poll; 99 = unranked.
+    """
+    comp = (ev.get("competitions") or [{}])[0]
+    teams = {}
+    for t in comp.get("competitors", []) or []:
+        info = t.get("team", {}) or {}
+        rec = ""
+        for r in t.get("records", []) or []:
+            if r.get("type") == "total":
+                rec = str(r.get("summary", "") or "")
+                break
+        try:
+            cr = int((t.get("curatedRank") or {}).get("current") or 0)
+        except (TypeError, ValueError):
+            cr = 0
+        teams[t.get("homeAway", "")] = {
+            "name": str(info.get("shortDisplayName") or info.get("displayName") or ""),
+            "abbr": str(info.get("abbreviation", "") or ""),
+            "score": str(t.get("score", "") or ""),
+            "record": rec,
+            "rank": str(cr) if 1 <= cr <= 25 else "",
+            "conf": ESPN_CF_SLUGS.get(str(info.get("conferenceId", "")), ""),
+        }
+    status = comp.get("status", {}) or {}
+    stype = status.get("type", {}) or {}
+    state = str(stype.get("state", "") or "").lower()
+    state = {"pre": "pre", "in": "live", "post": "final"}.get(state, "pre")
+    names = []
+    for b in comp.get("broadcasts") or []:
+        names.extend(b.get("names", []) or [])
+    try:
+        dt = datetime.datetime.fromisoformat(
+            str(ev.get("date", "")).replace("Z", "+00:00")
+        )
+        epoch = int(dt.timestamp())
+        start_date = _et(dt).strftime("%m/%d/%Y")
+    except (ValueError, TypeError):
+        epoch = 0
+        start_date = ""
+    notes = [str(n.get("headline", "") or "") for n in (comp.get("notes") or [])]
+    return {
+        "id": "espn-" + str(ev.get("id", "") or ""),
+        "state": state,
+        "away": teams.get("away", {}).get("name", ""),
+        "home": teams.get("home", {}).get("name", ""),
+        "awayTag": teams.get("away", {}).get("abbr", ""),
+        "homeTag": teams.get("home", {}).get("abbr", ""),
+        "awayScore": teams.get("away", {}).get("score", ""),
+        "homeScore": teams.get("home", {}).get("score", ""),
+        "awayRank": teams.get("away", {}).get("rank", ""),
+        "homeRank": teams.get("home", {}).get("rank", ""),
+        "awayRecord": teams.get("away", {}).get("record", ""),
+        "homeRecord": teams.get("home", {}).get("record", ""),
+        "awayConf": teams.get("away", {}).get("conf", ""),
+        "homeConf": teams.get("home", {}).get("conf", ""),
+        "startTime": str(stype.get("shortDetail", "") or ""),
+        "startDate": start_date,
+        "startEpoch": epoch,
+        "network": "/".join(dict.fromkeys(names)),
+        "period": str(status.get("period", "") or ""),
+        "clock": str(status.get("displayClock", "") or ""),
+        "title": "; ".join(n for n in notes if n) or str(ev.get("shortName", "") or ""),
+    }
+
+
+def fetch_cf_espn(timeout=12):
+    """ESPN's default CFB scoreboard window (current games only)."""
+    url = ESPN_WEB + "?" + urllib.parse.urlencode({"groups": "80", "limit": "200"})
+    payload = get_json(url, timeout=timeout)
+    return [norm_cf_espn(ev) for ev in payload.get("events", [])]
+
+
+def _same_game(a, b):
+    """Same matchup: kickoff within 3h and both team pairs agree (either
+    orientation). TBD slots never match anything (both CFP slots would
+    otherwise token-match each other)."""
+    if any(str(x or "").strip().upper() == "TBD"
+           for x in (a.get("away"), a.get("home"), b.get("away"), b.get("home"))):
+        return False
+    ea, eb = a.get("startEpoch") or 0, b.get("startEpoch") or 0
+    if ea and eb and abs(ea - eb) > 3 * 3600:
+        return False
+    fwd = (
+        team_ok(a.get("away", ""), a.get("away", ""), a.get("awayTag", ""),
+                b.get("away", ""), b.get("awayTag", ""))
+        and team_ok(a.get("home", ""), a.get("home", ""), a.get("homeTag", ""),
+                    b.get("home", ""), b.get("homeTag", ""))
+    )
+    flip = (
+        team_ok(a.get("away", ""), a.get("away", ""), a.get("awayTag", ""),
+                b.get("home", ""), b.get("homeTag", ""))
+        and team_ok(a.get("home", ""), a.get("home", ""), a.get("homeTag", ""),
+                    b.get("away", ""), b.get("awayTag", ""))
+    )
+    return fwd or flip
+
+
+def merge_cf(games, extra):
+    """Fold ESPN's window into the NCAA list: shared games enrich in place
+    (network/scores), ESPN-only games (conference titles, CFP, bowls) are
+    appended. Returns (games, added)."""
+    added = 0
+    for g in extra:
+        match = None
+        for o in games:
+            if _same_game(o, g):
+                match = o
+                break
+        if match is None:
+            games.append(g)
+            added += 1
+            continue
+        if not match.get("network") and g.get("network"):
+            match["network"] = g["network"]
+        for k in ("awayScore", "homeScore", "period", "clock"):
+            if not match.get(k) and g.get(k):
+                match[k] = g[k]
+        # NCAA titles are just the two team names; ESPN labels the big ones
+        # ("SEC Championship", "College Football Playoff First Round Game").
+        big = ("Championship", "Playoff", "Bowl")
+        gt, mt = str(g.get("title") or ""), str(match.get("title") or "")
+        if any(b in gt for b in big) and not any(b in mt for b in big):
+            match["title"] = gt
+    return games, added
 
 
 ESPN_NFL = "https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
@@ -707,6 +859,44 @@ def _bound_output(out):
     raise ValueError("result exceeded size cap after trimming")
 
 
+def _bucket_is_current(games):
+    """True if the bucket plausibly holds this week's games: something
+    live, or a kickoff within two days of now."""
+    now = time.time()
+    for g in games:
+        if g.get("state") == "live":
+            return True
+        ep = g.get("startEpoch") or 0
+        if ep and now - 2 * 86400 <= ep <= now + 2 * 86400:
+            return True
+    return False
+
+
+def probe_neighbor_weeks(year, week, games):
+    """The NCAA scoreboard's own week numbering can drift from the date
+    estimate (2026: its week 1 is Sep 5, not the last Saturday of August),
+    and postseason weeks (CFP, bowls) are simply empty there. When the
+    estimated bucket holds nothing near today, merge in week-1/week+1.
+    Returns (games, probed_count)."""
+    if _bucket_is_current(games):
+        return games, 0
+    seen = {g.get("id") for g in games}
+    probed = 0
+    for wk in (week - 1, week + 1):
+        if wk < 1:
+            continue
+        try:
+            payload, _ = fetch(year, wk)
+        except Exception:  # noqa: BLE001 - neighbor is best-effort
+            continue
+        probed += 1
+        for g in (norm_game(x) for x in payload.get("games", [])):
+            if g.get("id") not in seen:
+                seen.add(g.get("id"))
+                games.append(g)
+    return games, probed
+
+
 def main(argv):
     if len(argv) >= 2 and argv[1] == "weeks":
         y, w, off = estimate()
@@ -742,16 +932,26 @@ def main(argv):
         y, w, _ = estimate()
         year = year or y
         week = week or w
+    explicit_week = _int_arg("--week") is not None
     try:
         out = {"year": year, "week": week}
         if league in ("all", "ncaaf"):
             payload, url = fetch(year, week)
             games = [norm_game(g) for g in payload.get("games", [])]
+            if explicit_week:
+                weeks_probed = 0
+            else:
+                games, weeks_probed = probe_neighbor_weeks(year, week, games)
             try:
                 games, networks_patched = enrich_games(games)
                 enriched = networks_patched > 0
             except Exception:  # noqa: BLE001 - never let enrichment break primary
                 enriched, networks_patched = False, 0
+            espn_added = 0
+            try:
+                games, espn_added = merge_cf(games, fetch_cf_espn())
+            except Exception:  # noqa: BLE001 - ESPN window is additive
+                pass
             for g in games:
                 # Match tags are internal only; keep the payload contract stable.
                 g.pop("awayTag", None)
@@ -761,6 +961,8 @@ def main(argv):
                 "source": url,
                 "enriched": enriched,
                 "networksPatched": networks_patched,
+                "weeksProbed": weeks_probed,
+                "espnAdded": espn_added,
                 "games": games,
             })
         if league in ("all", "nfl"):

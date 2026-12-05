@@ -44,8 +44,13 @@ NFL scopes: `All NFL`, `Division` (+ `nflDivision`: `afc/nfc-east/north/south/we
 1. NCAA scoreboard (`ncaa-api.henrygd.me` live scrape, `data.ncaa.com`
    archive fallback) — college scores, states, kickoffs. The S3 archive
    lags the current season; the public demo proxy is ~5 req/s (we poll 60s).
+   The scoreboard's own week numbering can drift from the calendar estimate
+   and its buckets hold no CFP/bowl games, so when the estimated week has
+   nothing near today the neighbors (week ±1) are probed and merged.
 2. ESPN (`site.web.api.espn.com` scoreboard) — NCAA TV-network enrichment
-   (86/86 Week 2) and all NFL scores/schedules/networks. Note the
+   (86/86 Week 2), the current CFB window merged in every poll (conference
+   titles, CFP playoff games and bowls — none of which the NCAA feed
+   carries), and all NFL scores/schedules/networks. Note the
    `site.api.espn.com` host is Akamai-blocked (403); `site.web` serves the
    same JSON.
 3. Sleeper (`api.sleeper.app` state = authoritative NFL week;
